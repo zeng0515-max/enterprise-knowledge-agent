@@ -29,12 +29,12 @@
 pythonProject3/
 ├── app.py                  # FastAPI 后端主入口
 ├── frontend.py             # Streamlit 前端界面
-├── start.py                # 一键启动脚本
-├── mcp_server.py           # MCP 服务端
+── start.py                # 一键启动脚本
+── mcp_server.py           # MCP 服务端
 ├── mcp_client.py           # MCP 客户端
 ├── requirements.txt        # 依赖列表
 ├── .env                    # 环境变量配置（不上传）
-── qa_agent/
+├── qa_agent/
 │   ├── agent.py            # ReAct Agent 核心
 │   ├── tools.py            # 工具集（计算/检索/文件/时间）
 │   ├── vectorstore.py      # 向量数据库模块
