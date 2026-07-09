@@ -1,0 +1,149 @@
+"""日志采集与Token统计模块"""
+import os
+import json
+import time
+import threading
+import glob
+from datetime import datetime
+from typing import Optional
+
+
+LOG_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
+
+MAX_LOG_SIZE = 10 * 1024 * 1024  # 单日志文件最大 10MB
+
+# 日志写入锁，防止多线程并发写入导致数据交错
+_log_lock = threading.Lock()
+
+
+def _rotate_log_if_needed(log_file: str):
+    """日志文件超过大小限制时自动轮转（兼容 Windows）"""
+    if os.path.exists(log_file) and os.path.getsize(log_file) >= MAX_LOG_SIZE:
+        rotated = log_file.replace(".jsonl", f"_{int(time.time())}.jsonl.bak")
+        try:
+            # Windows 下目标存在时 rename 会失败，先删除旧备份
+            if os.path.exists(rotated):
+                os.remove(rotated)
+            os.rename(log_file, rotated)
+        except OSError:
+            pass
+
+
+def log_model_call(
+    model: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    response_time_ms: float = 0,
+    question: str = "",
+    answer: str = "",
+    error: Optional[str] = None,
+):
+    """记录一次模型调用"""
+    entry = {
+        "timestamp": datetime.now().isoformat(),
+        "model": model,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "response_time_ms": round(response_time_ms, 2),
+        "question": question[:200],
+        "answer_preview": answer[:300],
+        "error": error,
+    }
+
+    log_file = os.path.join(LOG_DIR, f"model_calls_{datetime.now():%Y%m%d}.jsonl")
+    with _log_lock:
+        _rotate_log_if_needed(log_file)
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def log_qa(question: str, answer: str, response_time_ms: float):
+    """记录一次问答"""
+    entry = {
+        "timestamp": datetime.now().isoformat(),
+        "question": question,
+        "answer_preview": answer[:500],
+        "response_time_ms": round(response_time_ms, 2),
+    }
+    log_file = os.path.join(LOG_DIR, f"qa_{datetime.now():%Y%m%d}.jsonl")
+    with _log_lock:
+        _rotate_log_if_needed(log_file)
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def get_stats() -> dict:
+    """从日志文件实时计算统计信息（重启不丢失）"""
+    total_calls = 0
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    total_tokens = 0
+    total_response_time_ms = 0.0
+    qa_count = 0
+
+    # 从 model_calls 日志统计
+    for log_file in glob.glob(os.path.join(LOG_DIR, "model_calls_*.jsonl")):
+        try:
+            with open(log_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                        total_calls += 1
+                        total_prompt_tokens += entry.get("prompt_tokens", 0)
+                        total_completion_tokens += entry.get("completion_tokens", 0)
+                        total_tokens += entry.get("total_tokens", 0)
+                        total_response_time_ms += entry.get("response_time_ms", 0)
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            continue
+
+    # 从 qa 日志统计
+    for log_file in glob.glob(os.path.join(LOG_DIR, "qa_*.jsonl")):
+        try:
+            with open(log_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        json.loads(line)
+                        qa_count += 1
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            continue
+
+    avg_response_time_ms = 0
+    if total_calls > 0:
+        avg_response_time_ms = round(total_response_time_ms / total_calls, 2)
+
+    return {
+        "total_calls": total_calls,
+        "total_prompt_tokens": total_prompt_tokens,
+        "total_completion_tokens": total_completion_tokens,
+        "total_tokens": total_tokens,
+        "total_response_time_ms": total_response_time_ms,
+        "qa_count": qa_count,
+        "avg_response_time_ms": avg_response_time_ms,
+    }
+
+
+class Timer:
+    """计时上下文管理器"""
+
+    def __init__(self):
+        self.start = 0
+        self.elapsed_ms = 0
+
+    def __enter__(self):
+        self.start = time.perf_counter()
+        return self
+
+    def __exit__(self, *args):
+        self.elapsed_ms = (time.perf_counter() - self.start) * 1000
