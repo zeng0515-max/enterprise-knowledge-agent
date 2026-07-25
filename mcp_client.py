@@ -153,49 +153,4 @@ class MCPToolAdapter:
         ]
 
 
-# ============================================================
-# 演示：独立运行 MCP Client
-# ============================================================
-async def demo():
-    """演示 MCP Client 的完整调用链路"""
-    print("=" * 50)
-    print("  MCP Client 演示")
-    print("=" * 50)
 
-    # 1. 创建客户端（内存直连模式）
-    client = MCPToolAdapter()
-
-    # 2. 连接并发现工具
-    await client.connect()
-
-    # 3. 展示工具列表
-    print("\n[可用工具]")
-    for info in client.get_tools_info():
-        desc = info['description'].split('\n')[0]  # 只取第一行
-        print(f"  - {info['name']}: {desc}")
-
-    # 4. 调用工具演示
-    print("\n[工具调用演示]")
-
-    # 调用时间查询（get_current_time 无参数）
-    result = await client.call_tool("get_current_time", {})
-    print(f"  get_current_time() -> {result}")
-
-    # 调用计算器
-    result = await client.call_tool("calculator", {"expression": "2 * (3 + 4) ** 2"})
-    print(f"  calculator(2*(3+4)**2) -> {result}")
-
-    # 调用文档检索
-    result = await client.call_tool("document_search", {"query": "无畏契约", "k": 2})
-    print(f"  document_search('无畏契约') -> {result[:100]}...")
-
-    # 5. 释放资源
-    await client.close()
-
-    print("\n" + "=" * 50)
-    print("  演示完成")
-    print("=" * 50)
-
-
-if __name__ == "__main__":
-    asyncio.run(demo())

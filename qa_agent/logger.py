@@ -74,6 +74,48 @@ def log_qa(question: str, answer: str, response_time_ms: float):
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def log_react_step(
+    session_id: str,
+    iteration: int,
+    thought: str = "",
+    action: str = "",
+    action_params: dict = None,
+    observation: str = "",
+    reflection: str = "",
+):
+    """记录ReAct执行链路日志"""
+    entry = {
+        "timestamp": datetime.now().isoformat(),
+        "session_id": session_id,
+        "iteration": iteration,
+        "thought": thought[:500] if thought else "",
+        "action": action,
+        "action_params": action_params or {},
+        "observation": observation[:1000] if observation else "",
+        "reflection": reflection,
+    }
+
+    log_file = os.path.join(LOG_DIR, f"react_{datetime.now():%Y%m%d}.jsonl")
+    with _log_lock:
+        _rotate_log_if_needed(log_file)
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    
+    # 同时打印到控制台，方便调试
+    print(f"\n=== ReAct 第{iteration}轮 ===")
+    if thought:
+        print(f"📝 Thought: {thought[:200]}..." if len(thought) > 200 else f"📝 Thought: {thought}")
+    if action:
+        print(f"⚡ Action: {action}")
+        if action_params:
+            print(f"   参数: {action_params}")
+    if observation:
+        print(f"🔍 Observation: {observation[:200]}..." if len(observation) > 200 else f"🔍 Observation: {observation}")
+    if reflection:
+        print(f"💭 Reflection: {reflection}")
+    print("=" * 50)
+
+
 def get_stats() -> dict:
     """从日志文件实时计算统计信息（重启不丢失）"""
     total_calls = 0
