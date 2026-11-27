@@ -1,4 +1,9 @@
-"""日志采集与Token统计模块"""
+"""日志采集与Token统计模块
+
+完整问答日志开关：
+- ``LOG_FULL_QA=false``（默认）：只记录问题/答案的短预览，避免日志里落全量业务内容；
+- ``LOG_FULL_QA=true``：记录较长的问题与答案正文（上限 2000/4000 字符）。
+"""
 import os
 import json
 import time
@@ -12,6 +17,21 @@ LOG_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 
 MAX_LOG_SIZE = 10 * 1024 * 1024  # 单日志文件最大 10MB
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _question_limit() -> int:
+    return 2000 if _env_flag("LOG_FULL_QA") else 120
+
+
+def _answer_limit() -> int:
+    return 4000 if _env_flag("LOG_FULL_QA") else 200
 
 # 日志写入锁，防止多线程并发写入导致数据交错
 _log_lock = threading.Lock()
@@ -47,8 +67,8 @@ def log_model_call(
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
         "response_time_ms": round(response_time_ms, 2),
-        "question": question[:200],
-        "answer_preview": answer[:300],
+        "question": question[:_question_limit()],
+        "answer_preview": answer[:_answer_limit()],
         "error": error,
     }
 
@@ -63,8 +83,8 @@ def log_qa(question: str, answer: str, response_time_ms: float):
     """记录一次问答"""
     entry = {
         "timestamp": datetime.now().isoformat(),
-        "question": question,
-        "answer_preview": answer[:500],
+        "question": question[:_question_limit()],
+        "answer_preview": answer[:_answer_limit()],
         "response_time_ms": round(response_time_ms, 2),
     }
     log_file = os.path.join(LOG_DIR, f"qa_{datetime.now():%Y%m%d}.jsonl")

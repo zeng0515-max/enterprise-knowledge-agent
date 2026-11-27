@@ -27,6 +27,7 @@ wheels/
 
 # 虚拟环境
 venv/
+.venv/
 ENV/
 env/
 
@@ -42,8 +43,8 @@ data/chroma_db/
 data/logs/
 data/pdfs/*.pdf
 
-# 测试文件
-test_*.py
+# 测试文件（仅忽略仓库根目录的临时调试脚本；tests/ 下的用例必须纳入版本管理）
+/test_*.py
 
 # 临时文件
 *.tmp

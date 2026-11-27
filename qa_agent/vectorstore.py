@@ -1,4 +1,12 @@
-"""向量数据库模块：PDF解析、文本分块、Chroma存储与检索"""
+"""向量数据库模块：PDF解析、文本分块、Chroma存储与检索
+
+Embedding 说明：
+- 项目统一使用 DashScope text-embedding-v2 生成向量；
+- Chroma 显式传入 ``DashScopeEmbeddingFunction``，不再回落到
+  ``DefaultEmbeddingFunction``（ONNX / onnxruntime），避免在导入期或首次建集合时
+  加载本地 ONNX 模型（混合 Python 环境下会触发 onnxruntime DLL 初始化失败）；
+- ``chromadb`` 延迟导入，保证没有安装向量库依赖时 ``import qa_agent`` 仍然可用。
+"""
 import os
 import time
 from typing import List
@@ -7,10 +15,9 @@ from dotenv import load_dotenv
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
-import chromadb
 import dashscope
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 
 CHROMA_PERSIST_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "chroma_db")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-v2")
@@ -19,6 +26,7 @@ dashscope.api_key = DASHSCOPE_API_KEY
 
 # 全局缓存，避免每次检索都重新加载 Chroma
 _collection_cache = None
+_embedding_function_cache = None
 
 
 def _embed_batch(texts: List[str], batch_size: int = 25) -> List[List[float]]:
@@ -63,6 +71,55 @@ def _embed_query(text: str) -> List[float]:
                 raise RuntimeError("Embedding API调用失败，请稍后重试")
             time.sleep(1)  # 等待1秒后重试
     raise RuntimeError("Embedding API调用失败：未知错误")
+
+
+def _get_embedding_function():
+    """构造 DashScope 版 Chroma EmbeddingFunction（单例）。
+
+    这里延迟导入 chromadb，并且只在真正需要 Chroma 时才创建 EmbeddingFunction，
+    避免 ``import qa_agent`` 阶段就初始化 Chroma 的默认 ONNX embedding。
+    """
+    global _embedding_function_cache
+    if _embedding_function_cache is not None:
+        return _embedding_function_cache
+
+    from chromadb.api.types import EmbeddingFunction  # 延迟导入
+
+    class DashScopeEmbeddingFunction(EmbeddingFunction):
+        """把 Chroma 的 embedding 调用转接给 DashScope text-embedding-v2。"""
+
+        def __init__(self, model: str = None, batch_size: int = 25):
+            self.model = model or EMBEDDING_MODEL
+            self.batch_size = batch_size
+            # 兼容 chromadb 0.5.x 的 EmbeddingFunction 基类（无额外必填初始化）
+            try:
+                super().__init__()
+            except TypeError:
+                pass
+
+        def __call__(self, input: List[str]) -> List[List[float]]:
+            texts = [str(text) for text in input]
+            if not texts:
+                return []
+            return _embed_batch(texts, self.batch_size)
+
+        @staticmethod
+        def name() -> str:
+            """chromadb 1.x 需要稳定的 embedding function 名称。"""
+            return "dashscope"
+
+        def is_legacy(self) -> bool:
+            return True
+
+    _embedding_function_cache = DashScopeEmbeddingFunction()
+    return _embedding_function_cache
+
+
+def _get_client():
+    """延迟导入并创建 Chroma 持久化客户端。"""
+    import chromadb
+
+    return chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
 
 
 def load_pdf(pdf_path: str) -> List[Document]:
@@ -117,7 +174,7 @@ def build_vectorstore(
     if not chunks:
         raise ValueError("PDF文件中没有可提取的文本内容")
 
-    client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+    client = _get_client()
 
     # 删除旧集合，确保没有残留数据
     try:
@@ -128,6 +185,7 @@ def build_vectorstore(
     collection = client.get_or_create_collection(
         name="knowledge_base",
         metadata={"hnsw:space": "cosine"},
+        embedding_function=_get_embedding_function(),
     )
 
     texts = [c.page_content for c in chunks]
@@ -158,12 +216,17 @@ def load_vectorstore():
     if not os.path.exists(CHROMA_PERSIST_DIR):
         return None
     try:
-        client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
-        # 列出已有集合，避免 collection 不存在时报错
-        existing = [c.name for c in client.list_collections()]
+        client = _get_client()
+        # 列出已有集合，避免 collection 不存在时报错（兼容 0.5.x/0.6+ 两种返回）
+        existing = [
+            getattr(name, "name", name) for name in client.list_collections()
+        ]
         if "knowledge_base" not in existing:
             return None
-        _collection_cache = client.get_collection("knowledge_base")
+        _collection_cache = client.get_collection(
+            "knowledge_base",
+            embedding_function=_get_embedding_function(),
+        )
         return _collection_cache
     except Exception:
         return None

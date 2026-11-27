@@ -14,6 +14,12 @@ st.set_page_config(
 )
 
 API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+API_KEY = os.getenv("API_KEY", "").strip()
+
+
+def _api_headers() -> dict:
+    """后端启用 API Key 鉴权时，所有请求带上 X-API-Key。"""
+    return {"X-API-Key": API_KEY} if API_KEY else {}
 
 # ---- 年轻化 CSS 样式 ----
 st.markdown("""
@@ -284,6 +290,7 @@ def call_api_stream(question: str, session_id: str):
         resp = requests.post(
             f"{API_BASE}/api/chat/stream",
             json={"question": question, "session_id": session_id},
+            headers=_api_headers(),
             timeout=120,
             stream=True,
         )
@@ -354,6 +361,7 @@ def upload_pdf(file) -> dict:
     resp = requests.post(
         f"{API_BASE}/api/upload_pdf",
         files={"file": (file.name, file.getvalue(), "application/pdf")},
+        headers=_api_headers(),
         timeout=60,
     )
     resp.raise_for_status()
@@ -361,13 +369,13 @@ def upload_pdf(file) -> dict:
 
 
 def rebuild_kb() -> dict:
-    resp = requests.post(f"{API_BASE}/api/rebuild_kb", timeout=300)
+    resp = requests.post(f"{API_BASE}/api/rebuild_kb", headers=_api_headers(), timeout=300)
     resp.raise_for_status()
     return resp.json()
 
 
 def get_stats() -> dict:
-    resp = requests.get(f"{API_BASE}/api/stats", timeout=10)
+    resp = requests.get(f"{API_BASE}/api/stats", headers=_api_headers(), timeout=10)
     resp.raise_for_status()
     return resp.json()
 

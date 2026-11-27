@@ -39,12 +39,14 @@ def validate_session_id(session_id: Optional[str]) -> bool:
     return bool(re.match(r'^[a-zA-Z0-9_-]{1,36}$', session_id))
 
 def validate_path_traversal(file_path: str, base_dir: str) -> str:
-    """路径穿越防护：normpath + startswith双重校验"""
-    full_path = os.path.normpath(os.path.join(base_dir, file_path))
-    base = os.path.normpath(base_dir)
-    if not full_path.startswith(base + os.sep) and full_path != base:
-        raise ValueError("安全限制：不允许访问该路径")
-    return full_path
+    """路径穿越防护：使用 pathlib.relative_to 严格校验目录边界。"""
+    base = Path(base_dir).resolve()
+    full_path = (base / file_path).resolve()
+    try:
+        full_path.relative_to(base)
+    except ValueError as exc:
+        raise ValueError("安全限制：不允许访问该路径") from exc
+    return str(full_path)
 
 def validate_pdf_magic_bytes(file_bytes: bytes) -> bool:
     """PDF魔数校验：%PDF-1.x"""
@@ -122,7 +124,14 @@ class MathCalculationInput(BaseModel):
             raise ValueError("session_id格式无效")
         return v
 
-# 安全数学计算：AST解析替代eval
+# 安全数学计算：AST解析替代eval。以下为软限制，可在解析和求值前拒绝明显恶意输入，
+# 但无法强制终止理论上能绕过这些检查的 CPU-bound 表达式；调用方已经放在线程池中隔离，
+# 如需更强保障可在工具外层改用进程池并设置硬超时。
+_MAX_AST_NODES = 200
+_MAX_AST_DEPTH = 100
+_MAX_POWER_EXPONENT = 10000
+_MAX_RESULT_DIGITS = 100000
+
 _SAFE_OPS = {
     ast.Add: operator.add, ast.Sub: operator.sub,
     ast.Mult: operator.mul, ast.Div: operator.truediv,
@@ -138,6 +147,37 @@ _SAFE_FUNCS = {
     "ceil": math.ceil, "floor": math.floor,
 }
 
+def _safe_pow(base: float, exponent: float):
+    """受限幂运算，避免超大整数指数占满内存。"""
+    if isinstance(exponent, int) and abs(exponent) > _MAX_POWER_EXPONENT:
+        raise ValueError("幂指数过大")
+    return _check_numeric_result(operator.pow(base, exponent))
+
+
+def _check_numeric_result(value):
+    """限制中间结果规模，防止超大整数继续参与运算。"""
+    if isinstance(value, int):
+        if len(str(abs(value))) > _MAX_RESULT_DIGITS:
+            raise ValueError("计算结果过大")
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("计算结果无效")
+    return value
+
+
+def _validate_expression_complexity(node: ast.AST, depth: int = 0) -> int:
+    """预检查 AST 节点数和嵌套深度，阻止恶意超大表达式。"""
+    if depth > _MAX_AST_DEPTH:
+        raise ValueError("表达式嵌套过深")
+
+    count = 1
+    for child in ast.iter_child_nodes(node):
+        count += _validate_expression_complexity(child, depth + 1)
+    if count > _MAX_AST_NODES:
+        raise ValueError("表达式过于复杂")
+    return count
+
+
 def _safe_eval_node(node: ast.AST):
     """安全解析AST节点"""
     if isinstance(node, ast.Expression):
@@ -150,29 +190,36 @@ def _safe_eval_node(node: ast.AST):
         op_type = type(node.op)
         if op_type not in _SAFE_OPS:
             raise ValueError(f"不支持的运算符: {op_type.__name__}")
-        return _SAFE_OPS[op_type](
-            _safe_eval_node(node.left),
-            _safe_eval_node(node.right),
-        )
+        left = _safe_eval_node(node.left)
+        right = _safe_eval_node(node.right)
+        if op_type is ast.Pow:
+            return _safe_pow(left, right)
+        return _check_numeric_result(_SAFE_OPS[op_type](left, right))
     if isinstance(node, ast.UnaryOp):
         op_type = type(node.op)
         if op_type not in _SAFE_OPS:
             raise ValueError(f"不支持的运算符: {op_type.__name__}")
-        return _SAFE_OPS[op_type](_safe_eval_node(node.operand))
+        return _check_numeric_result(_SAFE_OPS[op_type](_safe_eval_node(node.operand)))
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id in _SAFE_FUNCS:
             args = [_safe_eval_node(a) for a in node.args]
-            return _SAFE_FUNCS[node.func.id](*args)
+            func = _SAFE_FUNCS[node.func.id]
+            if func is pow:
+                if len(args) != 2:
+                    raise ValueError("pow 函数需要两个参数")
+                return _safe_pow(args[0], args[1])
+            return _check_numeric_result(func(*args))
         raise ValueError("不支持的函数调用")
     raise ValueError(f"不支持的表达式类型: {type(node).__name__}")
 
 def _safe_calculate(expression: str) -> float:
     """安全计算数学表达式"""
     tree = ast.parse(expression, mode="eval")
+    _validate_expression_complexity(tree)
     return _safe_eval_node(tree)
 
 def math_calculation(expression: str, session_id: Optional[str] = None) -> str:
-    """安全数学计算，使用AST解析替代eval防止代码注入"""
+    """安全数学计算，使用 AST 解析替代 eval，并通过软限制拒绝资源耗尽型表达式。"""
     try:
         result = _safe_calculate(expression)
         if result is None or (isinstance(result, float) and not (result == result)):
@@ -180,6 +227,8 @@ def math_calculation(expression: str, session_id: Optional[str] = None) -> str:
         return f"计算结果: {expression} = {result}"
     except ZeroDivisionError:
         return "计算错误：除数不能为零"
+    except OverflowError:
+        return "计算错误：数值溢出"
     except ValueError as e:
         return f"计算错误：{str(e)}"
     except Exception as e:
@@ -291,6 +340,8 @@ get_current_time_tool = StructuredTool.from_function(
 
 # -------------------------- 上传PDF工具 --------------------------
 
+MAX_PDF_SIZE = 50 * 1024 * 1024  # 50MB
+
 class UploadPdfInput(BaseModel):
     file_bytes: bytes = Field(description="PDF文件二进制内容")
     file_name: str = Field(description="文件名")
@@ -308,7 +359,7 @@ class UploadPdfInput(BaseModel):
     def file_bytes_valid(cls, v: bytes) -> bytes:
         if len(v) == 0:
             raise ValueError("文件内容为空")
-        if len(v) > 50 * 1024 * 1024:  # 50MB限制
+        if len(v) > MAX_PDF_SIZE:
             raise ValueError("文件大小超过限制(最大50MB)")
         if not validate_pdf_magic_bytes(v):
             raise ValueError("文件不是有效的PDF格式")
@@ -326,6 +377,10 @@ PDF_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "pdfs")
 def upload_pdf(file_bytes: bytes, file_name: str, session_id: Optional[str] = None) -> str:
     """上传PDF文件并自动构建向量知识库"""
     os.makedirs(PDF_DIR, exist_ok=True)
+    if len(file_bytes) > MAX_PDF_SIZE:
+        return "文件大小超过限制(最大50MB)"
+    if not validate_pdf_magic_bytes(file_bytes):
+        return "文件不是有效的PDF格式"
 
     # 生成唯一文件名（避免重复）
     file_hash = hashlib.md5(file_bytes).hexdigest()[:8]
@@ -336,8 +391,15 @@ def upload_pdf(file_bytes: bytes, file_name: str, session_id: Optional[str] = No
 
     try:
         with open(full_path, "wb") as f:
-            f.write(file_bytes)
+            chunk_size = 1024 * 1024
+            for offset in range(0, len(file_bytes), chunk_size):
+                f.write(file_bytes[offset:offset + chunk_size])
     except Exception as e:
+        try:
+            if os.path.exists(full_path):
+                os.remove(full_path)
+        except OSError:
+            pass
         return f"文件保存失败: {str(e)}"
 
     # 重建知识库
@@ -346,7 +408,10 @@ def upload_pdf(file_bytes: bytes, file_name: str, session_id: Optional[str] = No
         return f"PDF文件上传成功: {new_filename}\n知识库已自动更新"
     except Exception as e:
         # 清理已保存的文件
-        os.remove(full_path)
+        try:
+            os.remove(full_path)
+        except OSError:
+            pass
         return f"知识库更新失败: {str(e)}"
 
 upload_pdf_tool = StructuredTool.from_function(
@@ -541,7 +606,7 @@ def call_tool(tool_name: str, **kwargs) -> str:
         input_model = tool.args_schema
         validated_input = input_model(**kwargs)
         # 转换为字典并去除None值
-        clean_kwargs = {k: v for k, v in validated_input.dict().items() if v is not None}
-        return tool.run(**clean_kwargs)
+        clean_kwargs = {k: v for k, v in validated_input.model_dump().items() if v is not None}
+        return tool.invoke(clean_kwargs)
     except Exception as e:
         return f"工具调用失败: {str(e)}"

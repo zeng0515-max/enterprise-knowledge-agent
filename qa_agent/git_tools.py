@@ -21,32 +21,34 @@ from pydantic import BaseModel, Field, field_validator
 # 工作目录锁定（默认项目根目录）
 GIT_WORK_DIR = os.path.join(os.path.dirname(__file__), "..")
 
-# 全局开关：是否允许修改类操作
-ALLOW_GIT_MODIFICATIONS = True
+# 全局开关：是否允许修改类操作。默认禁用，需管理员显式开启。
+ALLOW_GIT_MODIFICATIONS = False
 
-# 高危命令黑名单
-DANGEROUS_COMMANDS = {
-    "git reset --hard",
-    "git clean -f",
-    "git clean -df",
-    "git push --force",
-    "git push -f",
-    "git rebase",
-    "git cherry-pick",
-    "git revert",
+# 高危命令序列，按 token 精确匹配，避免 commit message 等自由文本误伤。
+DANGEROUS_COMMAND_SEQUENCES = {
+    ("git", "reset", "--hard"),
+    ("git", "clean", "-f"),
+    ("git", "clean", "-df"),
+    ("git", "push", "--force"),
+    ("git", "push", "-f"),
+    ("git", "rebase"),
+    ("git", "cherry-pick"),
+    ("git", "revert"),
 }
 
 # -------------------------- 安全校验工具函数 --------------------------
 
 def validate_git_work_dir(repo_path: str) -> str:
     """工作目录锁定校验"""
-    full_path = os.path.normpath(os.path.join(GIT_WORK_DIR, repo_path))
-    base = os.path.normpath(GIT_WORK_DIR)
-    if not full_path.startswith(base + os.sep) and full_path != base:
-        raise ValueError("安全限制：不允许访问该目录")
-    if not os.path.isdir(full_path):
+    base = Path(GIT_WORK_DIR).resolve()
+    full_path = (base / repo_path).resolve()
+    try:
+        full_path.relative_to(base)
+    except ValueError as exc:
+        raise ValueError("安全限制：不允许访问该目录") from exc
+    if not full_path.is_dir():
         raise ValueError(f"目录不存在: {full_path}")
-    return full_path
+    return str(full_path)
 
 def validate_git_repo(repo_path: str) -> str:
     """校验是否为有效的Git仓库"""
@@ -56,12 +58,42 @@ def validate_git_repo(repo_path: str) -> str:
         raise ValueError(f"不是有效的Git仓库: {full_path}")
     return full_path
 
-def check_blacklist(command: str) -> None:
-    """检查命令是否在黑名单中"""
-    cmd_lower = command.strip().lower()
-    for dangerous in DANGEROUS_COMMANDS:
-        if dangerous.lower() in cmd_lower:
-            raise ValueError(f"禁止执行高危命令: {dangerous}")
+def validate_git_path_within_cwd(cwd: str, file_path: str) -> str:
+    """校验仓库内文件路径，禁止目录穿越。"""
+    base = Path(cwd).resolve()
+    candidate = (base / file_path).resolve()
+    try:
+        candidate.relative_to(base)
+    except ValueError as exc:
+        raise ValueError("安全限制：不允许访问该文件") from exc
+    return str(candidate)
+
+_VALUE_CONSUMING_OPTIONS = {"-m", "--message", "-F", "--file"}
+
+
+def _tokens_for_blacklist(args: List[str]) -> List[str]:
+    """构造用于黑名单匹配的 token，跳过自由文本参数值。"""
+    tokens = ["git"] + [str(arg) for arg in args]
+    filtered: List[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        filtered.append(token)
+        if token in _VALUE_CONSUMING_OPTIONS and index + 1 < len(tokens):
+            index += 2
+        else:
+            index += 1
+    return filtered
+
+
+def check_blacklist(args: List[str]) -> None:
+    """按连续 token 序列检查高危命令，不用字符串子串匹配。"""
+    tokens = [token.lower() for token in _tokens_for_blacklist(args)]
+    for dangerous in DANGEROUS_COMMAND_SEQUENCES:
+        pattern = list(dangerous)
+        for start in range(len(tokens) - len(pattern) + 1):
+            if tokens[start:start + len(pattern)] == pattern:
+                raise ValueError(f"禁止执行高危命令: {' '.join(dangerous)}")
 
 def check_modification_allowed() -> None:
     """检查是否允许修改操作"""
@@ -71,6 +103,7 @@ def check_modification_allowed() -> None:
 def run_git_command(args: List[str], cwd: str) -> str:
     """执行Git命令并返回结果"""
     try:
+        check_blacklist(args)
         result = subprocess.run(
             ["git"] + args,
             cwd=cwd,
@@ -80,6 +113,8 @@ def run_git_command(args: List[str], cwd: str) -> str:
             check=True,
         )
         return result.stdout.strip()
+    except ValueError as e:
+        return str(e)
     except subprocess.CalledProcessError as e:
         return f"命令执行失败: {e.stderr.strip()}"
     except subprocess.TimeoutExpired:
@@ -145,9 +180,7 @@ def git_diff(repo_path: str = ".", file_path: Optional[str] = None) -> str:
         args = ["diff"]
         if file_path:
             # 验证文件路径安全
-            full_file_path = os.path.normpath(os.path.join(cwd, file_path))
-            if not full_file_path.startswith(cwd + os.sep) and full_file_path != cwd:
-                return "安全限制：不允许访问该文件"
+            validate_git_path_within_cwd(cwd, file_path)
             args.append(file_path)
         return run_git_command(args, cwd)
     except ValueError as e:
@@ -269,9 +302,7 @@ def git_add(repo_path: str = ".", file_path: str = ".") -> str:
         
         # 验证文件路径安全
         if file_path != ".":
-            full_file_path = os.path.normpath(os.path.join(cwd, file_path))
-            if not full_file_path.startswith(cwd + os.sep) and full_file_path != cwd:
-                return "安全限制：不允许访问该文件"
+            validate_git_path_within_cwd(cwd, file_path)
         
         return run_git_command(["add", file_path], cwd)
     except ValueError as e:
