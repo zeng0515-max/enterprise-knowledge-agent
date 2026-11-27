@@ -1,12 +1,38 @@
+# 版本控制/CI 元数据（不进镜像，减小 build context）
 .git
+.github
 .gitignore
+.dockerignore
+
+# 虚拟环境与 Python 缓存
 .venv
 venv
+ENV
+env
 __pycache__
 *.py[cod]
 .pytest_cache
+.mypy_cache
+
+# IDE
 .idea
 .vscode
+
+# 运行时数据（compose 以 volume 挂载，绝不进镜像）
 data
+*.pdf
+
+# 测试与本地调试脚本
 tests
+test_*.py
+gen_*.py
+scripts
+
+# 日志/临时文件
 *.log
+*.tmp
+
+# 本地环境变量（构建不需要，避免把密钥带进 build context）
+.env
+.env.*
+requirements-dev.txt

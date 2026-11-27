@@ -1,4 +1,6 @@
 import asyncio
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -126,7 +128,26 @@ def test_git_blacklist_does_not_match_commit_message():
     assert result == "ok"
 
 
-def test_git_readonly_tool_still_available():
+def _make_temp_git_repo(tmp_path):
+    """在临时目录创建真实 git 仓库（不依赖被测仓库自身是否有 .git）。"""
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("未找到 git 可执行文件，跳过需要真实仓库的用例")
+    repo = tmp_path / "temp-repo"
+    repo.mkdir()
+    subprocess.run(
+        [git, "init", "-q"], cwd=repo, check=True, capture_output=True, text=True
+    )
+    return repo
+
+
+def test_git_readonly_tool_still_available(tmp_path, monkeypatch):
+    import qa_agent.git_tools as git_tools
+
+    repo = _make_temp_git_repo(tmp_path)
+    # 把工具的工作目录锁指向临时仓库：tarball / zip 解压目录（无 .git）也能跑
+    monkeypatch.setattr(git_tools, "GIT_WORK_DIR", str(repo))
+
     completed = SimpleNamespace(stdout="clean\n", stderr="", returncode=0)
     with patch("qa_agent.git_tools.subprocess.run", return_value=completed) as mock_run:
         result = call_tool("git_status", repo_path=".")
